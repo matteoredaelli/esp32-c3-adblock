@@ -28,8 +28,7 @@
 #define UPSTREAM_PORT 53
 #endif
 static const IPAddress UPSTREAM(UPSTREAM_IP);   // compile-time fallback
-static IPAddress upstreamDns;          // runtime upstream, see upstreamUseGateway()
-static bool      upstreamCustom = false;
+static IPAddress upstreamDns;          // runtime upstream, see upstreamApply()
 static const uint16_t DNS_PORT = 53;
 static const char* BLOCKLIST_PATH = "/blocklist.bin";
 static const int HASH_BYTES = 5;
@@ -226,43 +225,45 @@ static Dev* getClient(uint32_t ip) {
 }
 
 // ---------- upstream resolver ----------
-// Allowed lookups are forwarded here. Default: the DNS the router handed out
-// over DHCP, unless that is this device's own address (forwarding to ourselves
-// would loop) or missing - then the gateway, then the built-in fallback.
-// The dashboard can override it; that choice wins and is persisted.
-static const char *upstreamSource = "gateway";
-static void upstreamUseGateway() {
+// Allowed lookups are forwarded to one of:
+//   built-in (default) - the compile-time UPSTREAM_IP (Quad9). Independent of the LAN, which
+//                        matters because this box is often the BACKUP for a Pi-hole/AdGuard
+//                        that the router hands out over DHCP; forwarding there would fail
+//                        exactly when the backup is needed.
+//   router             - the DNS the router hands out over DHCP (else the gateway), opt-in.
+//   custom             - an address set on the dashboard.
+// Persisted in /upstream.cfg ("router" or an IPv4 address; absent = built-in).
+enum UpstreamMode { UP_BUILTIN, UP_ROUTER, UP_CUSTOM };
+static UpstreamMode upstreamMode = UP_BUILTIN;
+static IPAddress    upstreamSaved;               // the custom address, when UP_CUSTOM
+static const char*  upstreamSource = "built-in";
+// 0.0.0.0 and 255.255.255.255 parse as valid IPv4 but would silently stop all forwarding.
+static bool usableResolver(const IPAddress& ip) { return (uint32_t)ip != 0 && (uint32_t)ip != 0xFFFFFFFF; }
+static void upstreamApply() {
   const IPAddress self = WiFi.localIP();
-  const IPAddress dhcp = WiFi.dnsIP();
-  if ((uint32_t)dhcp != 0 && dhcp != self) {
-    upstreamDns = dhcp;
-    upstreamSource = "dhcp";
-    return;
+  if (upstreamMode == UP_CUSTOM) { upstreamDns = upstreamSaved; upstreamSource = "custom"; return; }
+  if (upstreamMode == UP_ROUTER) {
+    const IPAddress dhcp = WiFi.dnsIP(), gw = WiFi.gatewayIP();
+    if ((uint32_t)dhcp != 0 && dhcp != self) { upstreamDns = dhcp; upstreamSource = "router (dhcp)"; return; }
+    if ((uint32_t)gw != 0 && gw != self)     { upstreamDns = gw;   upstreamSource = "router (gateway)"; return; }
   }
-  const IPAddress gw = WiFi.gatewayIP();
-  if ((uint32_t)gw != 0 && gw != self) {
-    upstreamDns = gw;
-    upstreamSource = "gateway";
-  } else {
-    upstreamDns = UPSTREAM;
-    upstreamSource = "built-in";
-  }
+  upstreamDns = UPSTREAM; upstreamSource = "built-in";
 }
 static void upstreamLoad() {
+  upstreamMode = UP_BUILTIN;
   File f = LittleFS.open("/upstream.cfg", "r");
   if (f) {
-    String l = f.readStringUntil('\n'); l.trim();
+    String l = f.readStringUntil('\n'); l.trim(); f.close();
     IPAddress ip;
-    if (l.length() && ip.fromString(l)) { upstreamDns = ip; upstreamCustom = true; }
-    f.close();
+    if (l == "router") upstreamMode = UP_ROUTER;
+    else if (l.length() && ip.fromString(l) && usableResolver(ip)) { upstreamSaved = ip; upstreamMode = UP_CUSTOM; }
   }
-  if (!upstreamCustom) upstreamUseGateway();
+  upstreamApply();
 }
 static void upstreamSave() {
-  File f = LittleFS.open("/upstream.cfg", "w");
-  if (!f) return;
-  f.println(upstreamDns.toString());
-  f.close();
+  if (upstreamMode == UP_BUILTIN) { LittleFS.remove("/upstream.cfg"); return; }
+  File f = LittleFS.open("/upstream.cfg", "w"); if (!f) return;
+  f.println(upstreamMode == UP_ROUTER ? String("router") : upstreamSaved.toString()); f.close();
 }
 
 // ---------- DNS ----------
@@ -365,8 +366,7 @@ static void handleStats() {
   String j = "{\"ip\":\"" + WiFi.localIP().toString() + "\",\"blocked\":" + totalBlocked + ",\"allowed\":" + totalAllowed +
              ",\"domains\":" + numHashes + ",\"rssi\":" + WiFi.RSSI() + ",\"temp\":" + String(temperatureRead(), 1) +
              ",\"heap\":" + ESP.getFreeHeap() + ",\"uptime\":\"" + ut + "\"" +
-             ",\"dns\":\"" + upstreamDns.toString() + "\",\"dnsCustom\":" + (upstreamCustom ? "true" : "false") +
-             ",\"dnsSource\":\"" + (upstreamCustom ? "custom" : upstreamSource) + "\"" +
+             ",\"dns\":\"" + upstreamDns.toString() + "\",\"dnsSource\":\"" + upstreamSource + "\"" +
              ",\"upurl\":\"" + jesc(updateUrl) + "\",\"upiv\":" + updateIntervalH + ",\"upstat\":\"" + jesc(updateStatus) + "\"" +
              ",\"blocking\":" + (blockingOn ? "true" : "false") +
              ",\"resumeIn\":" + (uint32_t)(!blockingOn && resumeAt ? (resumeAt - millis()) / 1000 : 0) +
@@ -635,9 +635,8 @@ void setup() {
 
   if (!connectWiFi()) startConfigPortal();   // portal blocks + reboots on save; returns only when connected
   Serial.printf("WiFi up: %s\n", WiFi.localIP().toString().c_str());
-  if (!upstreamCustom) upstreamUseGateway();  // DHCP is up: pick the default resolver
-  Serial.printf("upstream DNS: %s (%s)\n", upstreamDns.toString().c_str(),
-                upstreamCustom ? "set on the dashboard" : upstreamSource);
+  upstreamApply();                              // DHCP is up now (matters for "router" mode)
+  Serial.printf("upstream DNS: %s (%s)\n", upstreamDns.toString().c_str(), upstreamSource);
   if (MDNS.begin("c3adblock")) { MDNS.addService("http", "tcp", 80); Serial.println("dashboard: http://c3adblock.local"); }
 
   if (strcmp(WEB_PASS, "CHANGE_ME_WEB_PASSWORD") == 0 || strcmp(OTA_PASS, "CHANGE_ME_OTA_PASSWORD") == 0)
@@ -670,23 +669,19 @@ void setup() {
     if (web.hasArg("h")) { updateIntervalH = web.arg("h").toInt(); if (updateIntervalH < 1) updateIntervalH = 1; }
     saveUpdateCfg(); web.send(200, "text/plain", "ok");
   });
-  web.on("/setdns", []() {               // /setdns?ip=x.x.x.x  or  /setdns?gw=1
+  web.on("/setdns", []() {               // /setdns?ip=x.x.x.x | ?router=1 | ?reset=1 (built-in)
     if (!requireAuth()) return;
-    const String ip = web.arg("ip");
-    if (web.hasArg("gw") || !ip.length()) {
-      upstreamCustom = false;
-      LittleFS.remove("/upstream.cfg");
-      upstreamUseGateway();
-    } else {
+    if (web.hasArg("reset")) upstreamMode = UP_BUILTIN;
+    else if (web.hasArg("router")) upstreamMode = UP_ROUTER;
+    else {
       IPAddress v;
-      if (!v.fromString(ip)) { web.send(400, "text/plain", "not an IPv4 address"); return; }
+      if (!v.fromString(web.arg("ip"))) { web.send(400, "text/plain", "not an IPv4 address"); return; }
+      if (!usableResolver(v)) { web.send(400, "text/plain", "0.0.0.0 / broadcast is not a resolver"); return; }
       if (v == WiFi.localIP()) { web.send(400, "text/plain", "that is this device; pick another resolver"); return; }
-      upstreamDns = v;
-      upstreamCustom = true;
-      upstreamSave();
+      upstreamSaved = v; upstreamMode = UP_CUSTOM;
     }
-    Serial.printf("[dns] upstream -> %s (%s)\n", upstreamDns.toString().c_str(),
-                  upstreamCustom ? "set on the dashboard" : upstreamSource);
+    upstreamSave(); upstreamApply();
+    Serial.printf("[dns] upstream -> %s (%s)\n", upstreamDns.toString().c_str(), upstreamSource);
     web.send(200, "text/plain", upstreamDns.toString());
   });
   web.begin();
